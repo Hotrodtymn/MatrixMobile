@@ -50,10 +50,20 @@ test('widget loader handles missing/malformed records without writes or task dep
  assert.equal(h.writes.length,0);
 });
 
+function widgetThemeModule() {
+ return load('src/components/tasks/taskTheme.ts',()=>({StyleSheet:{create:styles=>styles}}));
+}
+function widgetRenderer(model, React) {
+ const primitives={...require('../node_modules/react-native-android-widget/lib/commonjs/widgets/FlexWidget'),...require('../node_modules/react-native-android-widget/lib/commonjs/widgets/TextWidget')};
+ const {buildWidgetTree}=require('../node_modules/react-native-android-widget/lib/commonjs/api/build-widget-tree');
+ const component=load('src/widgets/MatrixCompatibilityWidget.tsx',name=>name==='react'?{default:React,__esModule:true}:name.endsWith('taskTheme')?widgetThemeModule():name.endsWith('widgetRenderQueue')?{}:name.endsWith('loadTodayWidget')?{}:name.endsWith('todayWidgetModel')?model:name.endsWith('todayWidgetNavigation')?{TODAY_WIDGET_URI:'matrix-today://dashboard/today'}:primitives);
+ return {component,buildWidgetTree};
+}
+const widgetNodes=tree=>[tree,...(tree.children??[]).flatMap(widgetNodes)];
 test('headless handler reads persisted content on add/update/resize and ignores unrelated/deleted/click events',async()=>{
  const {model}=domain();let reads=0;
  const react={createElement:(type,props,...children)=>({type,props,children})};
- const component=load('src/widgets/MatrixCompatibilityWidget.tsx',name=>name==='react'?{default:react,__esModule:true}:name.endsWith('widgetRenderQueue')?{enqueueWidgetRender:work=>work()}:name.endsWith('loadTodayWidget')?{loadTodayWidget:async()=>{reads++;return model.selectTodayWidget([reminder('Call Mom',{priority:'high'})],[alarm()],now);}}:name.endsWith('todayWidgetModel')?model:name.endsWith('todayWidgetNavigation')?{TODAY_WIDGET_URI:'matrix-today://dashboard/today'}:{FlexWidget:'FlexWidget',TextWidget:'TextWidget'});
+ const component=load('src/widgets/MatrixCompatibilityWidget.tsx',name=>name==='react'?{default:react,__esModule:true}:name.endsWith('taskTheme')?widgetThemeModule():name.endsWith('widgetRenderQueue')?{enqueueWidgetRender:work=>work()}:name.endsWith('loadTodayWidget')?{loadTodayWidget:async()=>{reads++;return model.selectTodayWidget([reminder('Call Mom',{priority:'high'})],[alarm()],now);}}:name.endsWith('todayWidgetModel')?model:name.endsWith('todayWidgetNavigation')?{TODAY_WIDGET_URI:'matrix-today://dashboard/today'}:{FlexWidget:'FlexWidget',TextWidget:'TextWidget'});
  const renders=[];
  for(const event of ['WIDGET_ADDED','WIDGET_UPDATE','WIDGET_RESIZED','WIDGET_DELETED','WIDGET_CLICK'])await component.compatibilityWidgetTaskHandler({widgetInfo:{widgetName:'MatrixCompatibility',height:80},widgetAction:event,renderWidget:value=>renders.push(value)});
  await component.compatibilityWidgetTaskHandler({widgetInfo:{widgetName:'Other'},widgetAction:'WIDGET_ADDED',renderWidget(){throw Error('wrong widget');}});
@@ -73,17 +83,72 @@ module.exports={load};
 
 test('real 0.26 widget renderer accepts ready, empty and error layouts in both themes without Fragments',()=>{
  const {model}=domain();const React=require('react');
- const primitives={...require('../node_modules/react-native-android-widget/lib/commonjs/widgets/FlexWidget'),...require('../node_modules/react-native-android-widget/lib/commonjs/widgets/TextWidget')};
- const {buildWidgetTree}=require('../node_modules/react-native-android-widget/lib/commonjs/api/build-widget-tree');
- const component=load('src/widgets/MatrixCompatibilityWidget.tsx',name=>name==='react'?{default:React,__esModule:true}:name.endsWith('widgetRenderQueue')?{}:name.endsWith('loadTodayWidget')?{}:name.endsWith('todayWidgetModel')?model:name.endsWith('todayWidgetNavigation')?{TODAY_WIDGET_URI:'matrix-today://dashboard/today'}:primitives);
+ const {component,buildWidgetTree}=widgetRenderer(model,React);
  const snapshot=model.selectTodayWidget([reminder('Call Mom',{priority:'high'})],[alarm()],now);
  const collect=tree=>[tree.props.text,...(tree.children??[]).flatMap(collect)].filter(Boolean);
  for(const light of [true,false])for(const state of [snapshot,model.selectTodayWidget([],[],now),model.widgetError(now)]) {
-  const tree=buildWidgetTree(React.createElement(component.MatrixTodayWidget,{model:state,height:80,light}));
+  const tree=buildWidgetTree(React.createElement(component.MatrixTodayWidget,{model:state,width:180,height:80,light,fontScale:1}));
   assert.equal(tree.type,'LinearLayoutWidget');const text=collect(tree).join(' | ');
   if(state.state==='error')assert.match(text,/Cannot load Today/);
   else if(state.rows.length){assert.match(text,/Call Mom/);assert.match(text,/HIGH/);}
   else assert.match(text,/No more reminders today/);
+ }
+});
+
+test('widget budgets room for the alarm and ellipsizes titles across launcher sizes',()=>{
+ const {model}=domain();
+ const React=require('react');
+ const {component,buildWidgetTree}=widgetRenderer(model,React);
+ const longTitle='A long reminder title with unbroken text '+ 'W'.repeat(90);
+ const priorities=['high','medium','low','none','none','none'];
+ const snapshot=model.selectTodayWidget(priorities.map((priority,i)=>
+  reminder(String(i),{priority,title:i===0?longTitle:`Reminder ${i}`})
+ ),[alarm({title:'An especially long alarm title '.repeat(10)})],now);
+ const render=(screenInfo,width,height)=>{
+  const {light,dark}=component.todayWidgetRepresentation(snapshot,{width,height,screenInfo});
+  return [buildWidgetTree(light),buildWidgetTree(dark)];
+ };
+ const compact=render({fontScale:1},180,80);
+ for(const [index,tree] of compact.entries()) {
+  const nodes=widgetNodes(tree);
+  const text=nodes.map(node=>node.props.text);
+  assert.equal(tree.props.borderRadius.topLeft,14);
+  assert.ok(text.includes('M'));
+  assert.ok(text.includes('Today'));
+  assert.ok(text.includes('HIGH'));
+  assert.ok(!text.includes('Reminder 1'));
+  assert.ok(!text.some(value=>value?.startsWith('Updated')));
+  const title=nodes.find(node=>node.props.text===longTitle);
+  assert.equal(title.props.maxLines,1);
+  assert.equal(title.props.truncate,'END');
+  const titleColumn=nodes.find(node=>node.children?.includes(title));
+  assert.equal(titleColumn.props.width,0);
+  assert.equal(titleColumn.props.weight,1);
+  const alarmText=nodes.find(node=>node.props.text===snapshot.alarm);
+  assert.equal(alarmText.props.truncate,'END');
+  const alarmCard=nodes.find(node=>node.children?.includes(alarmText));
+  assert.equal(alarmCard.props.borderRadius.topLeft,8);
+  assert.notEqual(alarmCard.props.backgroundColor,tree.props.backgroundColor);
+  const priority=nodes.find(node=>node.props.text==='HIGH');
+  const colors=model.priorityPresentation('high');
+  assert.ok(priority.props.color.toLowerCase().endsWith((index===0?colors.lightColor:colors.color).slice(1).toLowerCase()));
+ }
+ const countRows=tree=>widgetNodes(tree).filter(node=>snapshot.rows.some(row=>row.title===node.props.text)).length;
+ assert.equal(countRows(render({fontScale:1},170,64)[0]),1);
+ assert.equal(countRows(render({fontScale:1},300,260)[0]),5);
+ for(const height of [79,119,159]) {
+  assert.ok(countRows(render({fontScale:1},300,height+1)[0])>=countRows(render({fontScale:1},300,height)[0]));
+ }
+ assert.ok(countRows(render({fontScale:1.6},300,160)[0])<countRows(render({fontScale:1},300,160)[0]));
+ assert.equal(countRows(render(undefined,NaN,-1)[0]),1);
+ assert.ok(widgetNodes(render({fontScale:1},300,260)[0]).some(node=>node.props.text===`Updated ${snapshot.updated}`));
+ assert.ok(widgetNodes(render({fontScale:1.6},180,80)[0]).some(node=>node.props.text===snapshot.alarm));
+ const unknown=model.selectTodayWidget([], [alarm({weekdays:[]}),alarm({id:'known'})],now);
+ for(const light of [true,false]) {
+  const tree=buildWidgetTree(React.createElement(component.MatrixTodayWidget,{model:unknown,width:180,height:80,light,fontScale:1}));
+  const warning=widgetNodes(tree).find(node=>node.props.text===unknown.alarm);
+  assert.match(warning.props.text,/^Known alarm:/);
+  assert.ok(warning.props.color.toLowerCase().endsWith(widgetThemeModule().taskTheme(light).error.slice(1).toLowerCase()));
  }
 });
 
